@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  BookmarkPlus,
   ChevronDown,
   ChevronRight,
   FileText,
@@ -18,6 +19,8 @@ import { useDropzone, type DropEvent } from 'react-dropzone';
 import ReactMarkdown from 'react-markdown';
 import DocumentTree from './components/DocumentTree';
 import PasswordGate from './components/PasswordGate';
+import RevisionSheet from './components/RevisionSheet';
+import SaveSelectionButton, { ANSWER_ATTRIBUTE } from './components/SaveSelectionButton';
 import SetupDiagnostics from './components/SetupDiagnostics';
 import SettingsModal, { loadSettings } from './components/SettingsModal';
 import type {
@@ -32,6 +35,14 @@ import type {
 } from './types';
 import { DEFAULT_SETTINGS } from './types';
 import { summarizeUploads } from '@/lib/upload-summary';
+import {
+  addNote,
+  readNotes,
+  removeNote,
+  REVISION_NOTES_KEY,
+  sourceNames,
+  type RevisionNote,
+} from '@/lib/revision-notes';
 import {
   DESELECTED_KEY,
   deselectedOf,
@@ -142,6 +153,11 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  // "My Revision Sheet": passages saved from answers, kept in this browser.
+  const [notes, setNotes] = useState<RevisionNote[]>([]);
+  const [view, setView] = useState<'chat' | 'revision'>('chat');
+  const [toast, setToast] = useState<string | null>(null);
+  const notesRef = useRef<RevisionNote[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // The latest lists, for code that reads them after an await or from a callback made
@@ -213,7 +229,21 @@ export default function Home() {
     setSettings(loadSettings());
     foldersRef.current = readStoredList(FOLDERS_KEY);
     setFolders(foldersRef.current);
+    try {
+      notesRef.current = readNotes(localStorage.getItem(REVISION_NOTES_KEY));
+    } catch {
+      notesRef.current = [];
+    }
+    setNotes(notesRef.current);
   }, []);
+
+  // Hide the "Saved" message after a moment.
+  useEffect(() => {
+    if (toast) {
+      const timer = setTimeout(() => setToast(null), 2000);
+      return () => clearTimeout(timer);
+    }
+  }, [toast]);
 
   useEffect(() => {
     documentsRef.current = documents;
@@ -678,6 +708,38 @@ export default function Home() {
     setExpandedSources(new Set());
   };
 
+  const changeNotes = (next: RevisionNote[]) => {
+    notesRef.current = next;
+    setNotes(next);
+    try {
+      localStorage.setItem(REVISION_NOTES_KEY, JSON.stringify(next));
+    } catch {
+      // The notes still show for this visit.
+    }
+  };
+
+  // Save a passage selected inside answer `answerIndex`, with the question it answered and
+  // the filenames from that answer's Sources Used. The latest list is read from the ref, so
+  // two quick saves can't overwrite each other.
+  const saveSelection = (text: string, answerIndex: number) => {
+    let question = '';
+    for (let i = answerIndex - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        question = messages[i].content;
+        break;
+      }
+    }
+    const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const result = addNote(
+      notesRef.current,
+      { text, question, sources: sourceNames(messages[answerIndex]?.sources) },
+      id,
+      new Date(),
+    );
+    if (result.added) changeNotes(result.notes);
+    setToast(result.added ? 'Saved to Revision Sheet' : 'Already in your Revision Sheet');
+  };
+
   const toggleSources = (messageIndex: number) => {
     const newExpanded = new Set(expandedSources);
     if (newExpanded.has(messageIndex)) {
@@ -764,6 +826,24 @@ export default function Home() {
                 <X className="w-4 h-4 text-slate-500" />
               </button>
             </div>
+
+            {/* My Revision Sheet */}
+            <button
+              onClick={() => setView(view === 'revision' ? 'chat' : 'revision')}
+              className={`w-full mb-4 flex items-center gap-2 px-3 py-2 text-sm rounded-lg transition-colors ${
+                view === 'revision'
+                  ? 'bg-columbia-50 text-columbia-700 font-medium'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <BookmarkPlus className="w-4 h-4" />
+              <span className="flex-1 text-left">My Revision Sheet</span>
+              {notes.length > 0 && (
+                <span className="text-xs font-semibold bg-columbia-100 text-columbia-700 px-2 py-0.5 rounded-full">
+                  {notes.length}
+                </span>
+              )}
+            </button>
 
             {/* Upload Area */}
             <div
@@ -915,8 +995,16 @@ export default function Home() {
             </button>
           </header>
 
-          {/* Messages */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+          {view === 'revision' && (
+            <RevisionSheet
+              notes={notes}
+              onDelete={(id) => changeNotes(removeNote(notesRef.current, id))}
+              onBackToChat={() => setView('chat')}
+            />
+          )}
+
+          {/* Messages (kept mounted while the Revision Sheet is open, so the chat is as you left it) */}
+          <div className={`flex-1 overflow-y-auto p-4 sm:p-6 ${view === 'revision' ? 'hidden' : ''}`}>
             {messages.length === 0 ? (
               <div className="max-w-2xl mx-auto text-center py-8 sm:py-12">
                 <Sparkles className="w-12 h-12 mx-auto mb-4 text-columbia-500" />
@@ -954,6 +1042,7 @@ export default function Home() {
                       } rounded-2xl px-4 py-3 shadow-sm`}
                     >
                       <div
+                        {...(msg.role === 'assistant' ? { [ANSWER_ATTRIBUTE]: i } : {})}
                         className={`markdown-content ${
                           msg.role === 'user' ? 'text-white' : 'text-slate-700'
                         }`}
@@ -1029,7 +1118,7 @@ export default function Home() {
           </div>
 
           {/* Input */}
-          <div className="border-t border-slate-200 bg-white p-4">
+          <div className={`border-t border-slate-200 bg-white p-4 ${view === 'revision' ? 'hidden' : ''}`}>
             <form onSubmit={handleSubmit} className="max-w-3xl mx-auto flex gap-3">
               <input
                 type="text"
@@ -1058,6 +1147,15 @@ export default function Home() {
             </form>
           </div>
         </main>
+        {view === 'chat' && <SaveSelectionButton onSave={saveSelection} />}
+        {toast && (
+          <div
+            role="status"
+            className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 rounded-lg bg-slate-800 px-4 py-2 text-sm text-white shadow-lg"
+          >
+            {toast}
+          </div>
+        )}
         </div>
       </div>
     </PasswordGate>
